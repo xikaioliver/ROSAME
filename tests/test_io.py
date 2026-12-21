@@ -89,3 +89,31 @@ def test_action_model_equality_and_diff():
     am.add_effects["move"] = am.add_effects["move"] + [(pd.domain.get_predicate("powered"), ())]
     assert am != pd.action_model
     assert am.diff(pd.action_model) == ["move: add effect (powered) only in this model"]
+
+
+def test_traces_jsonl_round_trip_with_partial_states_unknowns_and_negatives(tmp_path):
+    import math
+    import rosame
+    from planning_structs import PartialState
+    d = switches_domain()
+    objs = [("r0", "room"), ("r1", "room"), ("s0", "switch")]
+    order = ["(robot-at r0)", "(robot-at r1)", "(on s0)"]
+    traces = [
+        Trace(objs, [["(robot-at r0)"], PartialState({"(robot-at r1)": 1, "(on s0)": 0.25}), None],
+              ["(move r0 r1)", None], negatives=[["(turn-on s0 r1)"], [], ["(move r0 r1)", 1]]),
+        Trace(objs, [[1.0, float("nan"), 0.0], [float("nan")] * 3], [0], proposition_order=order,
+              action_order=["(move r0 r1)"]),
+    ]
+    rosame.io.write_traces_jsonl(traces, tmp_path / "t.jsonl")
+    back = rosame.io.read_traces_jsonl(tmp_path / "t.jsonl")
+    a, b = back
+    assert a.states[0] == ["(robot-at r0)"] and a.states[1] == PartialState({"(robot-at r1)": 1, "(on s0)": 0.25})
+    assert a.states[2] is None and a.actions == ["(move r0 r1)", None]
+    assert a.negatives == [["(turn-on s0 r1)"], [], ["(move r0 r1)", 1]]
+    assert b.proposition_order == order and b.actions == [0] and b.negatives is None
+    assert b.states[0][0] == 1.0 and math.isnan(b.states[0][1]) and all(math.isnan(v) for v in b.states[1])
+    g = rosame.Grounder(d)
+    vec = Trace(objs, [g.encode_state(objs, PartialState({"(on s0)": 1}))], [])
+    rosame.io.write_traces_jsonl([vec], tmp_path / "v.jsonl", domain=d)
+    (v,) = rosame.io.read_traces_jsonl(tmp_path / "v.jsonl")
+    assert v.states[0] == PartialState({"(on s0)": 1.0})

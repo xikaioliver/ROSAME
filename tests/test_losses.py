@@ -33,15 +33,18 @@ def padded(states, gb):
     return out
 
 
-def naive_terms(model, d, objs, acts, s, prior_weight):
+def naive_terms(model, d, objs, acts, s, prior_weight, del_prior_weight=0.2, conditional=True, del_prior="no_delete"):
     """One trace, unpadded, transition by transition: summed terms and the T * P entry count."""
     total = 0.0
     for t, a in enumerate(acts):
         pre, add, dele = naive_ground(model, d, objs, a)
         touched = pre + add + dele > 0
         s1, s2 = s[t], s[t + 1]
+        w_pre = s1.detach() if conditional else 1.0
         total = total + ((s1 * (1 - dele) + (1 - s1) * add - s2) ** 2).sum() + (((1 - s1) * pre) ** 2).sum() \
-            + prior_weight * ((1 - pre) ** 2 * touched).sum()
+            + prior_weight * (w_pre * (1 - pre) ** 2 * touched).sum() \
+            + del_prior_weight * ((((1 - s1) * (1 - s2)).detach() * (1 - dele) ** 2) if del_prior == "delete"
+                                  else ((1 - s1).detach() * dele ** 2)) [touched].sum()
     return total, len(acts) * s.shape[1]
 
 
@@ -55,10 +58,11 @@ def zero(model, states):
         s.grad = None
 
 
+@pytest.mark.parametrize("del_prior", ["no_delete", "delete"])
 @pytest.mark.parametrize("reduction", ["trace", "transition"])
-def test_reductions_match_naive_reference(reduction):
+def test_reductions_match_naive_reference(reduction, del_prior):
     d, model, g, gb, objs_list, acts_list, states = setup()
-    terms = [naive_terms(model, d, o, a, s, 0.2) for o, a, s in zip(objs_list, acts_list, states)]
+    terms = [naive_terms(model, d, o, a, s, 0.2, del_prior=del_prior) for o, a, s in zip(objs_list, acts_list, states)]
     if reduction == "trace":
         ref = sum(t / c for t, c in terms) / len(terms)
     else:
@@ -68,7 +72,7 @@ def test_reductions_match_naive_reference(reduction):
     zero(model, states)
     S = padded(states, gb)
     pre, add, dele = model(gb)
-    loss = rosame_loss(pre, add, dele, S[:, :-1], S[:, 1:], gb, reduction=reduction)
+    loss = rosame_loss(pre, add, dele, S[:, :-1], S[:, 1:], gb, reduction=reduction, del_prior=del_prior)
     loss.backward()
     assert loss.item() == pytest.approx(ref.item(), rel=1e-5)
     # states were copied into the padded tensor; compare parameter gradients only
@@ -121,7 +125,8 @@ def test_prior_gradient_matches_the_papers_definition(reduction):
     d, model, g, gb, *_ = setup()
     S = torch.rand(gb.schema.shape[0], gb.schema.shape[1] + 1, gb.num_props_max)
     pre, add, dele = model(gb)
-    ours = rosame_loss(pre, add, dele, S[:, :-1], S[:, 1:], gb, reduction=reduction, return_terms=True)["prior"]
+    ours = rosame_loss(pre, add, dele, S[:, :-1], S[:, 1:], gb, reduction=reduction, conditional_prior=False,
+                       return_terms=True)["prior"]
     real = gb.step_mask[:, :, None] & gb.prop_mask[:, None, :]
     full = 0.2 * (1 - pre) ** 2 * real                                                # all real entries
     paper = (full.sum((1, 2)) / real.sum((1, 2))).mean() if reduction == "trace" else full.sum() / gb.num_transitions
@@ -138,10 +143,12 @@ def test_terms_hyperparameters_and_validation():
     S = torch.rand(gb.schema.shape[0], gb.schema.shape[1] + 1, gb.num_props_max)
     pre, add, dele = model(gb)
     t = ROSAMELoss()(pre, add, dele, S[:, :-1], S[:, 1:], gb, return_terms=True)
-    assert set(t) == {"loss", "prediction", "applicability", "prior"}
-    assert t["loss"].item() == pytest.approx((t["prediction"] + t["applicability"] + t["prior"]).item())
+    assert set(t) == {"loss", "prediction", "applicability", "prior", "del_prior"}
+    assert t["loss"].item() == pytest.approx((t["prediction"] + t["applicability"] + t["prior"] + t["del_prior"]).item())
     assert ROSAMELoss(prior_weight=0)(pre, add, dele, S[:, :-1], S[:, 1:], gb, return_terms=True)["prior"].item() == 0
     assert "reduction='transition'" in repr(ROSAMELoss())
-    for kw in ({"prior_weight": -1}, {"endpoint_weight": 0}, {"reduction": "mean"}):
+    assert ROSAMELoss(del_prior_weight=0)(pre, add, dele, S[:, :-1], S[:, 1:], gb, return_terms=True)["del_prior"].item() == 0
+    for kw in ({"prior_weight": -1}, {"del_prior_weight": -1}, {"negative_weight": -1}, {"endpoint_weight": 0},
+               {"reduction": "mean"}):
         with pytest.raises(ValueError):
             ROSAMELoss(**kw)
