@@ -17,7 +17,8 @@ changed; the settings under "Migration" reproduce 0.3.0 exactly.
   `planning_structs.Trace.negatives`. Their loss is `negative_weight * P(applicable)^2` with
   `P(applicable) = prod_j (1 - pre_j (1 - s_j))` (`rosame.negative_loss`,
   `rosame.applicability_probability`, `ROSAMELoss.negatives`, `Grounder.collate_negatives`).
-  A trace may consist of one state and its negative examples only.
+  A negative example on its own (a state and an action not applicable in it) is a trace with that
+  one state, no executed actions and the action in `negatives`.
 - **Partially observed states**: unknown values (`planning_structs.PartialState`, a `None` state,
   or `NaN` entries in vectors), distinct from known probabilities. `learn` gives each a learnable
   value fitted jointly with the model and returns the completed states in `LearnResult.states`

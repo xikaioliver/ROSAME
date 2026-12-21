@@ -230,8 +230,10 @@ Trace(objects, states, actions,
 ```
 
 `negatives[t]` refers to `states[t]`, which may be partially observed. Negative actions take the
-same forms as actions. A negative example on its own is a trace with one state and no actions:
-`Trace(objects, [state], [], negatives=[[action, ...]])`.
+same forms as actions. A negative example on its own (a state and an action not applicable in it)
+is a trace with just that state, an empty list of executed actions (so no transitions), and the
+action in `negatives`: `Trace(objects, [state], [], negatives=[[action]])`. Several actions not
+applicable in the same state go in the same list.
 
 Atoms may also be `planning_structs.Proposition` objects. Objects inside `Action` and `Proposition`
 objects are matched by name to the trace's objects.
