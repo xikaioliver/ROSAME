@@ -66,3 +66,11 @@ class BucketBatchSampler(Sampler[List[int]]):
     def __len__(self) -> int:
         n = len(self.sizes)
         return n // self.batch_size if self.drop_last else math.ceil(n / self.batch_size)
+
+
+def expected_count(dataset_total: float, batch_traces: int, dataset_traces: int) -> float:
+    """The number of transitions (or negative examples) expected in a mini-batch of `batch_traces`
+    traces drawn from a dataset of `dataset_traces` traces holding `dataset_total` of them:
+    dataset_total * batch_traces / dataset_traces. Pass it as num_transitions / num_negatives to the
+    losses, so every example keeps the same weight whatever else is in its batch."""
+    return dataset_total * batch_traces / dataset_traces if dataset_traces else 0.0

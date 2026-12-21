@@ -114,6 +114,89 @@ def switches_traces(rng: random.Random, n: int, lengths=(3, 8)):
     return out
 
 
+def inapplicable_actions(domain: Domain, spec, objects, state, rng: random.Random, n: int):
+    """Up to n actions (distinct objects, well typed) whose preconditions under `spec` fail in `state`."""
+    names = [n_ for n_, _ in objects]
+    types = {o: domain.get_type(t) for o, t in objects}
+    options = []
+    for a in domain.action_schemas:
+        for args in permutations(names, a.arity):
+            if all(types[o].is_child_of(t) for o, t in zip(args, a.types)) and \
+                    not {(p, tuple(args[i - 1] for i in x)) for p, x in spec[a.name][0]} <= set(state):
+                options.append(f"({a.name}{''.join(' ' + o for o in args)})")
+    return rng.sample(options, min(n, len(options)))
+
+
+def soundness_violations(model_am, traces, spec=SWITCHES_MODEL):
+    """Checks a learned model against the reference: preconditions and deletes may only add literals that
+    every transition of the data confirms (true before; false before and after), add effects must match."""
+    out = []
+    for a, (pre, add, dele) in spec.items():
+        lp, la, ld = (set((p.name, tuple(x)) for p, x in lits) for lits in model_am.schema(a))
+        if not set(pre) <= lp: out.append(f"{a}: missing precondition(s) {set(pre) - lp}")
+        if set(add) != la: out.append(f"{a}: add effects {la} != {set(add)}")
+        if not set(dele) <= ld: out.append(f"{a}: missing delete(s) {set(dele) - ld}")
+        for tr in traces:
+            for t, (name, args) in enumerate(tr.actions):
+                if name != a:
+                    continue
+                g = lambda lit: (lit[0], tuple(args[i - 1] for i in lit[1]))
+                s1, s2 = tr.states[t], tr.states[t + 1]
+                out += [f"{a}: extra precondition {l} false before {name}{args}" for l in lp - set(pre) if g(l) not in s1]
+                out += [f"{a}: extra delete {l} true around {name}{args}" for l in ld - set(dele) if g(l) in s1 or g(l) in s2]
+    return sorted(set(out))
+
+
+BLOCKS_MODEL = {
+    "pickup": ([("clear", (1,)), ("ontable", (1,)), ("handempty", ())], [("holding", (1,))],
+               [("clear", (1,)), ("ontable", (1,)), ("handempty", ())]),
+    "putdown": ([("holding", (1,))], [("clear", (1,)), ("ontable", (1,)), ("handempty", ())], [("holding", (1,))]),
+    "stack": ([("holding", (1,)), ("clear", (2,))], [("on", (1, 2)), ("clear", (1,)), ("handempty", ())],
+              [("holding", (1,)), ("clear", (2,))]),
+    "unstack": ([("on", (1, 2)), ("clear", (1,)), ("handempty", ())], [("holding", (1,)), ("clear", (2,))],
+                [("on", (1, 2)), ("clear", (1,)), ("handempty", ())]),
+}
+
+
+def blocks_domain() -> Domain:
+    return Domain([("block", None)],
+                  [("on", ["block", "block"]), ("ontable", ["block"]), ("clear", ["block"]), ("holding", ["block"]),
+                   ("handempty", [])],
+                  [("pickup", ["block"]), ("putdown", ["block"]), ("stack", ["block", "block"]),
+                   ("unstack", ["block", "block"])], name="blocksworld")
+
+
+def blocks_traces(rng: random.Random, n: int, negatives: int = 0):
+    """Random walks of 3-6 steps over 3-5 blocks, half starting with a block held. Returns the full traces
+    and the same traces with only the first and last states known (intermediate states None), each state
+    with `negatives` inapplicable actions."""
+    d = blocks_domain()
+    full, hidden = [], []
+    for _ in range(n):
+        names = [f"b{i}" for i in range(rng.randint(3, 5))]
+        blocks = names[:]
+        rng.shuffle(blocks)
+        init = set()
+        if rng.random() < 0.5:
+            init.add(("holding", (blocks.pop(),)))
+        else:
+            init.add(("handempty", ()))
+        towers = []
+        for b in blocks:
+            if towers and rng.random() < 0.5:
+                towers[rng.randrange(len(towers))].append(b)
+            else:
+                towers.append([b])
+        for t in towers:
+            init |= {("ontable", (t[0],)), ("clear", (t[-1],))} | {("on", (t[i + 1], t[i])) for i in range(len(t) - 1)}
+        objects = [(b, "block") for b in names]
+        states, actions = simulate(d, BLOCKS_MODEL, objects, init, rng.randint(3, 6), rng)
+        negs = [inapplicable_actions(d, BLOCKS_MODEL, objects, s, rng, negatives) for s in states] if negatives else None
+        full.append(Trace(objects, states, actions))
+        hidden.append(Trace(objects, [states[0]] + [None] * (len(actions) - 1) + [states[-1]], actions, negatives=negs))
+    return full, hidden
+
+
 def random_actions(domain: Domain, objects, rng: random.Random, n: int):
     """n random grounded actions (distinct, type-compatible objects), as (name, args)."""
     from planning_structs import Instance
@@ -129,16 +212,26 @@ def naive_propositions(domain: Domain, objects) -> List[Tuple[str, Tuple[str, ..
             if all(types[o].is_child_of(t) for o, t in zip(args, p.types))]
 
 
+def slot_values(model) -> torch.Tensor:
+    """[N, 3] per lifted slot: P(pre), P(add), P(del and not add), summed case by case."""
+    from rosame.cases import CASE_ROLES
+    probs = model.case_probabilities()
+    cols = [[CASE_ROLES[c][0] for c in model.cases], [CASE_ROLES[c][1] for c in model.cases],
+            [CASE_ROLES[c][2] and not CASE_ROLES[c][1] for c in model.cases]]
+    return torch.stack([sum(probs[:, i] for i, on in enumerate(col) if on) if any(col) else probs[:, 0] * 0
+                        for col in cols], 1)
+
+
 def naive_ground(model, domain: Domain, objects, action) -> torch.Tensor:
-    """[3, P] grounded (pre, add, del) of one action call, slot by slot, from the role probabilities."""
-    probs = model.role_probabilities()
+    """[3, P] grounded (pre, add, del) of one action call, slot by slot, from the case probabilities."""
+    values = slot_values(model)
     props = {a: i for i, a in enumerate(naive_propositions(domain, objects))}
     out = torch.zeros(3, len(props))
     name, args = action
     for k, (a, p, x) in enumerate(model.triples):
         if a.name == name:
             j = props[(p.name, tuple(args[i - 1] for i in x))]
-            out[:, j] += torch.stack([probs[k, 2] + probs[k, 3], probs[k, 1], probs[k, 3]])
+            out[:, j] += values[k]
     return out
 
 

@@ -111,8 +111,8 @@ def test_learn_prepares_identically_with_declared_orders():
                               proposition_order=order_p, action_order=order_a))
     (ep, sp), (ed, sd) = prepare_traces(g, plain), prepare_traces(g, declared)
     assert sp == sd
-    for (o1, s1, c1), (o2, s2, c2) in zip(ep, ed):
-        assert o1 == o2 and torch.equal(s1, s2) and c1 == c2
+    for e1, e2 in zip(ep, ed):
+        assert e1.objects == e2.objects and torch.equal(e1.states, e2.states) and e1.calls == e2.calls
 
 
 def test_learn_accepts_integer_actions_in_instance_order():
@@ -122,9 +122,9 @@ def test_learn_accepts_integer_actions_in_instance_order():
     inst = Instance(d, tr.objects)
     _, acts = names_of(inst, tr.objects)
     names = [f"({a}{''.join(' ' + o for o in args)})" for a, args in tr.actions]
-    (_, _, calls_idx), = prepare_traces(g, [Trace(tr.objects, tr.states, [acts.index(n) for n in names])])[0]
-    (_, _, calls_name), = prepare_traces(g, [Trace(tr.objects, tr.states, names)])[0]
-    assert calls_idx == calls_name
+    (by_index,), _ = prepare_traces(g, [Trace(tr.objects, tr.states, [acts.index(n) for n in names])])
+    (by_name,), _ = prepare_traces(g, [Trace(tr.objects, tr.states, names)])
+    assert by_index.calls == by_name.calls
 
 
 def test_jsonl_round_trip_with_orders(tmp_path):

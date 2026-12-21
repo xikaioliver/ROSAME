@@ -6,6 +6,78 @@ All notable changes to this package are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
+Negative examples, partially observed states, configurable cases, new priors, and fixed literals.
+Requires `planning-structs` 0.3.0. Learned models can differ from 0.3.0's, because the defaults
+changed; the settings under "Migration" reproduce 0.3.0 exactly.
+
+### Added
+- **Negative examples**: actions known not to be applicable in a state, given per state in
+  `planning_structs.Trace.negatives`. Their loss is `negative_weight * P(applicable)^2` with
+  `P(applicable) = prod_j (1 - pre_j (1 - s_j))` (`rosame.negative_loss`,
+  `rosame.applicability_probability`, `ROSAMELoss.negatives`, `Grounder.collate_negatives`).
+  A negative example on its own (a state and an action not applicable in it) is a trace with that
+  one state, no executed actions and the action in `negatives`.
+- **Partially observed states**: unknown values (`planning_structs.PartialState`, a `None` state,
+  or `NaN` entries in vectors), distinct from known probabilities. `learn` gives each a learnable
+  value fitted jointly with the model and returns the completed states in `LearnResult.states`
+  (`rosame.LatentStates`, `learn(..., lr_states=0.05)`, `missing_propositions="unknown"`).
+- **Configurable cases**: a literal's case is any combination of precondition, add and delete effect
+  allowed by assumption rules, written as strings (`"not (pre and add)"`, `"del -> pre"`, ...) or
+  functions (`rosame.allowed_cases`, `rosame.DEFAULT_ASSUMPTIONS`, `rosame.ALL_CASES`,
+  `ROSAME(..., assumptions=...)`, `learn(..., assumptions=...)`). `ROSAME.cases`,
+  `case_probabilities()` and `learned_cases()`.
+- Next-state inference that is exact for any set of cases, including add and delete together.
+- **Delete prior** for facts false before an action, which the data cannot decide once a delete no
+  longer needs a precondition: `ROSAMELoss(del_prior_weight=0.2, del_prior="no_delete")` (default)
+  prefers no delete, `del_prior_weight * (1 - s1) * del^2`, so deletes without preconditions are
+  learned only where the data shows them; `del_prior="delete"` prefers a delete for facts false
+  before and after, `del_prior_weight * (1 - s1)(1 - s2)(1 - del)^2`, which keeps learned states
+  within the real ones (a conservative model whose plans are valid in reality).
+- `ROSAMELoss(conditional_prior=...)` and `negative_weight`; `rosame.utils.expected_count` for
+  mini-batch normalisation.
+- **Fixed literals**: `ROSAME.fix_literals` fixes chosen lifted literals of a schema to a case, given
+  as `(schema, "(pred ?x2 ?x1)")` or `(schema, pred, positions)`, one case for all or a dict
+  `{literal: case}`; the rest of the schema is learned. `unfix_literals`, `fixed_literals`,
+  `schema_literals`, and `fix_schemas`, `unfix_schemas`, `fixed_schemas` for whole schemas. Fixed
+  literals output their case with probability 1, are not trained and are saved in checkpoints;
+  `learn` never changes them.
+- `learn(..., unobserved_schemas="conservative" | "init")` and `stats["fixed_schemas"]` (below).
+- JSON-lines traces store partial states (`{"partial": {...}}`), unknown states and entries
+  (`null`) and `"negatives"`.
+
+### Changed
+- **Default cases**: five (none, add, pre, pre+del, del) instead of four: a delete effect no longer
+  needs a precondition. Networks output one value per allowed case, so checkpoints of 0.3.0 load only
+  into a model with 0.3.0's rules (below).
+- **Precondition prior** applies where the fact is true before the action (weight `s1`), instead of
+  on every occurrence. Prior weights are computed without gradient, so the priors never push the
+  states.
+- **Schemas without any usable transition** are learned conservatively by default (every literal a
+  precondition that the action deletes, no add effects), instead of keeping their random initial
+  cases; `learn` releases them when data for them arrives.
+- Transitions' terms are averaged over transitions and negative examples over negative examples,
+  so the two kinds of evidence weigh `1 : negative_weight`; a kind absent from the data contributes
+  nothing.
+- `learn` keeps traces whole when chunking, and accepts traces with negative examples but no
+  transitions.
+- User guide: a complete first example, a guide to choosing settings, and a section on upgrading.
+- Requires `planning-structs>=0.3.0,<0.4`.
+
+### Removed
+- `rosame.ROLES` (use `model.cases` or `rosame.ALL_CASES`). `role_probabilities()` and
+  `learned_roles()` remain as aliases of `case_probabilities()` and `learned_cases()`.
+
+### Migration
+To reproduce 0.3.0 exactly (same networks, training and results, and to load its checkpoints):
+
+```python
+rosame.learn(domain, traces, assumptions=rosame.DEFAULT_ASSUMPTIONS + ("del -> pre",),
+             loss=rosame.ROSAMELoss(conditional_prior=False, del_prior_weight=0),
+             unobserved_schemas="init")
+```
+
 ## [0.3.0] - 2026-11-06
 
 Data in its own order, and planning objects as inputs. Everything is optional: existing code and

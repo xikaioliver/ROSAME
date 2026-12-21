@@ -1,7 +1,7 @@
 """
 Grounding lifted action-model slots onto object sets, for batched training.
 
-ROSAME's parameters are lifted: for every action schema, a probability over four roles for each of
+ROSAME's parameters are lifted: for every action schema, a probability over the allowed cases for each of
 its (predicate, binding) slots. Grounding an action a(o1, ..., ok) in an object set writes those slot
 values into a vector over that object set's propositions, at the propositions p(o_x1, ...) of its
 slots; every other entry is 0. The values depend only on the schema; the positions depend only on
@@ -27,7 +27,11 @@ Atoms, actions and states can be given in several forms:
             for a step to ignore
 Data in its own order is handled by Grounder.reorderer (proposition order of vectors) and
 Grounder.action_index_map / collate(..., action_orders=...) (integer actions).
-    state   an iterable of true atoms | a dict {atom: probability} | a tensor [P] of probabilities
+    state   an iterable of true atoms | a dict {atom: probability} (unlisted atoms 0) | a tensor [P]
+            of probabilities | a planning_structs.PartialState (unlisted atoms unknown) | None
+            (everything unknown). Encoded states are vectors of probabilities with NaN where a
+            proposition has no probability (unknown); learning gives those entries latent values.
+Negative examples (actions known NOT to be applicable in a state) are batched by collate_negatives.
 """
 from __future__ import annotations
 
@@ -40,6 +44,7 @@ import torch
 
 from planning_structs.domain import ActionSchema, Domain, Predicate
 from planning_structs.instance import Action, Instance, Proposition
+from planning_structs.trace import PartialState
 
 Signature = Tuple[str, ...]
 ObjectsLike = Union[Instance, Sequence[Tuple[str, str]]]
@@ -350,13 +355,13 @@ class Grounder:
         """A PropositionReorderer from data whose vector entries follow `proposition_order` (atoms in
         any accepted form, or Proposition objects) to this object set's proposition order.
 
-        missing     propositions of the object set that the order does not name: "error" (default)
-                    or "zero" (filled with 0)
+        missing     propositions of the object set that the order does not name: "error" (default),
+                    "zero" (filled with 0) or "unknown" (filled with NaN: no probability)
         on_unknown  atoms in the order with no proposition here (unknown names, wrong types, repeated
                     objects): "warn" (default), "ignore" or "raise"; their entries are dropped
         Duplicated atoms are always an error."""
-        if missing not in ("error", "zero"):
-            raise ValueError("missing must be 'error' or 'zero'")
+        if missing not in ("error", "zero", "unknown"):
+            raise ValueError("missing must be 'error', 'zero' or 'unknown'")
         tab = self.propositions(objects)
         names = self._names(objects)
         pos = {n: i for i, n in enumerate(names)}
@@ -383,8 +388,9 @@ class Grounder:
             p = inst.propositions[j]
             example = atom_str((p.predicate.name, tuple(canon[o] for o in p.args)))
             raise ValueError(f"{tab.num_props - found} proposition(s) of this object set are not in "
-                             f"proposition_order, e.g. {example}; pass missing='zero' to fill them with 0")
-        return PropositionReorderer(index, len(proposition_order))
+                             f"proposition_order, e.g. {example}; pass missing='zero' to fill them with 0, "
+                             f"or missing='unknown' to leave them unknown")
+        return PropositionReorderer(index, len(proposition_order), float("nan") if missing == "unknown" else 0.0)
 
     def _dense_table(self, objects: ObjectsLike):
         """All grounded actions of an object set (needs Instance.actions; small domains only)."""
@@ -408,18 +414,24 @@ class Grounder:
 
     def encode_state(self, objects: ObjectsLike, state, positions: Optional[Dict[str, int]] = None,
                      on_unknown: str = "warn") -> torch.Tensor:
-        """A state as a float vector [P] in proposition order. `state` is an iterable of true atoms,
-        a dict {atom: probability}, or already a tensor [P]. Atoms with no proposition (unknown
-        predicate or object, repeated objects, wrong types) are handled per on_unknown: "warn",
-        "ignore" or "raise"."""
+        """A state as a float vector [P] of probabilities in proposition order, NaN where unknown.
+        `state` is an iterable of true atoms (others 0), a dict {atom: probability} (unlisted 0), a
+        PartialState {atom: probability} (unlisted unknown), None (all unknown), or already a tensor
+        [P] (NaN = unknown). Atoms with no proposition (unknown predicate or object, repeated
+        objects, wrong types) are handled per on_unknown: "warn", "ignore" or "raise"."""
         tab = self.propositions(objects)
+        if state is None:
+            return torch.full((tab.num_props,), float("nan"))
         if isinstance(state, torch.Tensor):
             if state.shape != (tab.num_props,):
                 raise ValueError(f"state tensor has shape {tuple(state.shape)}, expected ({tab.num_props},)")
             return state.float()
         pos = positions if positions is not None else {n: i for i, n in enumerate(self._names(objects))}
-        items = state.items() if isinstance(state, dict) else ((a, 1.0) for a in state)
-        s = torch.zeros(tab.num_props)
+        if isinstance(state, PartialState):
+            items, s = state.items(), torch.full((tab.num_props,), float("nan"))
+        else:
+            items = state.items() if isinstance(state, dict) else ((a, 1.0) for a in state)
+            s = torch.zeros(tab.num_props)
         unknown = []
         for atom, prob in items:
             name, args = parse_atom(atom)
@@ -437,7 +449,8 @@ class Grounder:
         return s
 
     def decode_state(self, objects: ObjectsLike, state: torch.Tensor, threshold: float = 0.5) -> List[Atom]:
-        """True atoms of a state vector (entries > threshold), with your object names."""
+        """True atoms of a state vector (entries > threshold; unknown NaN entries are not), with your
+        object names."""
         inst = self.instance(objects)
         names = self._names(objects)
         pos = {o: i for i, o in enumerate(inst.objects)}
@@ -486,6 +499,29 @@ class Grounder:
                     slot_mask[b, t, :len(g.props)] = True
                 step_mask[b, t] = True
         return GroundedBatch(schema, props, slot_mask, self._prop_mask(objects_list), step_mask)
+
+    def collate_negatives(self, objects_list: Sequence[ObjectsLike], negatives_list: Sequence[Optional[Sequence[Sequence]]],
+                          action_orders: Optional[Sequence[Optional[Sequence]]] = None) -> Tuple[GroundedBatch, torch.Tensor]:
+        """Batch negative examples: per trace, one list per state of actions known NOT to be
+        applicable in that state (Trace.negatives; None for a trace without any). Returns the batch of
+        those actions, [B, M] with M the largest number of negatives in a trace, and state_index
+        [B, M]: the state each refers to. Actions take the forms of collate (integers index
+        action_orders[b] when given); a negative that repeats an object is masked out.
+
+            neg, state_index = grounder.collate_negatives(objects_list, negatives_list)
+            pre_n, _, _ = model(neg)
+            loss = rosame.negative_loss(pre_n, states, neg, state_index)"""
+        acts, idx = [], []
+        for negs in negatives_list:
+            negs = negs or []
+            acts.append([a for lst in negs for a in lst])
+            idx.append([t for t, lst in enumerate(negs) for _ in lst])
+        batch = self.collate(objects_list, acts, action_orders)
+        state_index = torch.zeros(batch.schema.shape, dtype=torch.long)
+        for b, ts in enumerate(idx):
+            if ts:
+                state_index[b, :len(ts)] = torch.tensor(ts)
+        return batch, state_index
 
     def collate_all_actions(self, objects_list: Sequence[ObjectsLike]) -> GroundedBatch:
         """Every grounded action of each object set, e.g. to score all candidate actions when the
